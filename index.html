@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Soil‑Pac‑Man — LUCAS grid</title>
+  <style>
+    :root { --bg:#0b1020; --fg:#e8f0ff; --accent:#78d0a7; --danger:#ff6b6b; --soil:#6b4f2a; }
+    html,body { height:100%; margin:0; font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif; background:radial-gradient(1200px 600px at 50% -10%, #1c2540 10%, var(--bg) 60%); color:var(--fg)}
+    .wrap { display:grid; place-items:center; gap:16px; padding:20px }
+    h1 { margin:8px 0 0 0; font-size:clamp(20px,3vw,28px) }
+    .hud { display:flex; gap:16px; align-items:center; flex-wrap:wrap; justify-content:center }
+    .card { background:#111833cc; backdrop-filter: blur(4px); border:1px solid #223; border-radius:16px; padding:10px 14px; box-shadow:0 10px 30px #0004 }
+    #game { image-rendering: pixelated; border-radius:18px; box-shadow: 0 8px 40px #0006; border:2px solid #334; background:#000 }
+    button { cursor:pointer; border:1px solid #2a334a; background:#0f1a34; color:var(--fg); padding:8px 12px; border-radius:12px; font-weight:600 }
+    button:hover { background:#132044 }
+    .pill { width:12px; height:12px; border-radius:50%; display:inline-block; margin-right:6px; background: var(--accent) }
+    .legend { font-size:14px; opacity:.9 }
+    .footer { opacity:.7; font-size:12px; text-align:center }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Soil‑Pac‑Man <span style="font-size:14px; opacity:.75">— griglia LUCAS 2×2 km</span></h1>
+    <div class="hud">
+      <div class="card">Punteggio: <span id="score">0</span></div>
+      <div class="card">Vite: <span id="lives">3</span></div>
+      <div class="card">Livello: <span id="level">1</span></div>
+      <div class="card legend">
+        <span class="pill" style="background:#c69c6d"></span>Campioni (core)
+        <span class="pill" style="background:#38bdf8"></span>Trivelle (power‑up)
+      </div>
+      <button id="btnReset" class="card">Restart</button>
+    </div>
+    <canvas id="game" width="672" height="744" aria-label="Soil Pac-Man"></canvas>
+    <div class="footer">Clicca sul gioco per attivare i tasti. Frecce ← ↑ → ↓ per muoverti.</div>
+  </div>
+
+<script>
+/**
+ * Soil‑Pac‑Man — LUCAS grid v2
+ * - Maze 28x31, corridoi a griglia regolare (look LUCAS 2×2 km).
+ * - Campioni = piccoli cilindri (core); Trivelle = cilindri turchesi.
+ * - Migliorata la gestione tasti: queue direzione e canvas focusable.
+ */
+(function(){
+  const TILE = 16, SCALE=1.5; // 24px
+  const TILE_SZ = TILE*SCALE|0; // 24
+  const COLS = 28, ROWS = 31;
+  const W = COLS*TILE_SZ, H = ROWS*TILE_SZ;
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  canvas.width = W; canvas.height = H;
+  canvas.setAttribute('tabindex','0');
+  canvas.addEventListener('click',()=>canvas.focus());
+
+  const ui = {
+    score: document.getElementById('score'),
+    lives: document.getElementById('lives'),
+    level: document.getElementById('level'),
+    reset: document.getElementById('btnReset')
+  };
+
+  // 0 empty, 1 wall, 2 pellet, 3 power, 4 gate (becomes 0 in maze)
+  function generateLucasRows(){
+    const grid = Array.from({length:ROWS},()=>Array(COLS).fill('1'));
+    // bordo interno
+    for(let x=1;x<COLS-1;x++){ grid[1][x]='0'; grid[ROWS-2][x]='0'; }
+    for(let y=1;y<ROWS-1;y++){ grid[y][1]='0'; grid[y][COLS-2]='0'; }
+    // linee orizz./vert. ogni 4 celle → effetto griglia
+    const hs=[3,7,11,15,19,23,27];
+    const vs=[3,7,11,15,19,23];
+    for(const y of hs){ for(let x=1;x<COLS-1;x++) grid[y][x]='0'; }
+    for(const x of vs){ for(let y=1;y<ROWS-1;y++) grid[y][x]='0'; }
+    // casa controllori
+    for(let y=13;y<=16;y++) for(let x=12;x<=15;x++) grid[y][x]=(y===15 && x===14)?'4':'0';
+    // tunnel laterale
+    grid[15][0]='0'; grid[15][COLS-1]='0';
+    // pellet e power‑up
+    for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++) if(grid[y][x]==='0') grid[y][x]='2';
+    [[3,3],[3,23],[27,3],[27,23]].forEach(([x,y])=>{ if(y<ROWS&&x<COLS) grid[y][x]='3'; });
+    return grid.map(r=>r.join(''));
+  }
+
+  const mazeRows = generateLucasRows();
+  const maze = mazeRows.map(r=>r.split('').map(c=>({'0':0,'1':1,'2':2,'3':3,'4':0}[c])));
+
+  const dirs = {
+    left:{x:-1,y:0, key:'ArrowLeft'}, right:{x:1,y:0,key:'ArrowRight'},
+    up:{x:0,y:-1,key:'ArrowUp'}, down:{x:0,y:1,key:'ArrowDown'}
+  };
+
+  function wrapX(x){ if(x<0) return COLS-1; if(x>=COLS) return 0; return x; }
+  function cellAt(px,py){ return { cx:Math.max(0,Math.min(COLS-1, Math.round(px))), cy:Math.max(0,Math.min(ROWS-1, Math.round(py))) } }
+
+  function drawMaze(){
+    ctx.fillStyle = '#000'; ctx.fillRect(0,0,W,H);
+    for(let y=0;y<ROWS;y++){
+      for(let x=0;x<COLS;x++){
+        if(maze[y][x]===1){
+          ctx.fillStyle = '#17304f';
+          ctx.fillRect(x*TILE_SZ,y*TILE_SZ,TILE_SZ,TILE_SZ);
+          ctx.strokeStyle = '#4aa3ff22';
+          ctx.strokeRect(x*TILE_SZ+1,y*TILE_SZ+1,TILE_SZ-2,TILE_SZ-2);
+        } else {
+          ctx.fillStyle = ((x+y)%2===0)?'#0b0f1a':'#0a0d17';
+          ctx.fillRect(x*TILE_SZ,y*TILE_SZ,TILE_SZ,TILE_SZ);
+        }
+      }
+    }
+  }
+
+  function drawPellets(){
+    for(let y=0;y<ROWS;y++){
+      for(let x=0;x<COLS;x++){
+        const cx = x*TILE_SZ+TILE_SZ/2, cy = y*TILE_SZ+TILE_SZ/2;
+        if(maze[y][x]===2){ // soil core
+          const r=TILE_SZ*0.20, h=TILE_SZ*0.35;
+          ctx.fillStyle = '#8c6239';
+          ctx.fillRect(cx-r, cy-h/2, r*2, h);
+          ctx.beginPath(); ctx.ellipse(cx, cy-h/2, r, r*0.55, 0, 0, Math.PI*2); ctx.fillStyle = '#c69c6d'; ctx.fill();
+          ctx.beginPath(); ctx.ellipse(cx, cy+h/2, r, r*0.55, 0, 0, Math.PI); ctx.fillStyle = '#6b4f2a'; ctx.fill();
+        }
+        if(maze[y][x]===3){ // power‑up core
+          const r=TILE_SZ*0.28, h=TILE_SZ*0.45;
+          ctx.fillStyle = '#38bdf8';
+          ctx.fillRect(cx-r, cy-h/2, r*2, h);
+          ctx.beginPath(); ctx.ellipse(cx, cy-h/2, r, r*0.6, 0, 0, Math.PI*2); ctx.fill();
+          ctx.beginPath(); ctx.ellipse(cx, cy+h/2, r, r*0.6, 0, 0, Math.PI); ctx.fill();
+        }
+      }
+    }
+  }
+
+  function Entity(x,y,speed,color){ return { x, y, dir:dirs.left, nextDir:null, speed, color, spawn:{x,y}, frightened:0, dead:false }; }
+  const player = Entity(14,23, 6, '#f9e27d');
+  const ghosts = [ Entity(13,14, 5.2, '#ff6b6b'), Entity(14,14, 5.2, '#70e0a0'), Entity(15,14, 5.2, '#8ec5ff') ];
+
+  let score=0, lives=3, level=1, gameOver=false, win=false;
+
+  function resetLevel(){
+    // rebuild pellets from template rows
+    for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++){
+      const c = mazeRows[y][x];
+      maze[y][x] = {'0':0,'1':1,'2':2,'3':3,'4':0}[c];
+    }
+    player.x=14; player.y=23; player.dir=dirs.left; player.nextDir=null; player.frightened=0; player.dead=false;
+    ghosts[0].x=13; ghosts[0].y=14; ghosts[1].x=14; ghosts[1].y=14; ghosts[2].x=15; ghosts[2].y=14;
+    ghosts.forEach(g=>{ g.dir=dirs.left; g.nextDir=null; g.frightened=0; g.dead=false; });
+    gameOver=false; win=false;
+  }
+
+  function restartAll(){ score=0; lives=3; level=1; resetLevel(); updateHUD(); }
+  function updateHUD(){ ui.score.textContent=score; ui.lives.textContent=lives; ui.level.textContent=level; }
+  ui.reset.addEventListener('click', restartAll);
+
+  // Controls (improved)
+  window.addEventListener('keydown',e=>{
+    if(e.key.startsWith('Arrow')){ e.preventDefault(); const nd = Object.values(dirs).find(d=>d.key===e.key); if(nd) player.nextDir = nd; }
+  });
+  window.addEventListener('keyup',e=>{ if(e.key.startsWith('Arrow')) e.preventDefault(); });
+
+  function canMove(x,y){
+    const ix = ((x%COLS)+COLS)%COLS; // wrap
+    if(y<0||y>=ROWS) return false;
+    const yy = Math.round(y), xx = Math.round(ix);
+    return maze[yy] && maze[yy][xx]!==1;
+  }
+
+  function stepEntity(e, dt){
+    const sp = e.speed * dt;
+    const cx = Math.round(e.x), cy = Math.round(e.y);
+    // queued turn near center
+    if(e.nextDir && Math.hypot(e.x-cx, e.y-cy) < 0.25){
+      if(canMove(cx+e.nextDir.x, cy+e.nextDir.y)){ e.dir = e.nextDir; e.nextDir=null; }
+    }
+    // if blocked, try queued direction immediately
+    if(!canMove(Math.round(e.x+e.dir.x), Math.round(e.y+e.dir.y))){
+      if(e.nextDir && canMove(Math.round(e.x+e.nextDir.x), Math.round(e.y+e.nextDir.y))){ e.dir = e.nextDir; e.nextDir=null; }
+    }
+    const nx = e.x + e.dir.x * sp, ny = e.y + e.dir.y * sp;
+    if(canMove(nx, ny)){ e.x = wrapX(nx); e.y = ny; }
+  }
+
+  function eatPellet(){
+    const {cx,cy} = cellAt(player.x, player.y);
+    if(maze[cy][cx]===2){ maze[cy][cx]=0; score+=10; updateHUD(); checkWin(); }
+    else if(maze[cy][cx]===3){ maze[cy][cx]=0; score+=50; player.frightened = 6.0; ghosts.forEach(g=>g.frightened = Math.max(g.frightened, 6.0)); updateHUD(); checkWin(); }
+  }
+
+  function checkWin(){
+    for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++) if(maze[y][x]===2||maze[y][x]===3) return;
+    win=true; level++; updateHUD(); setTimeout(()=>{ resetLevel(); }, 900);
+  }
+
+  function drawPlayer(){
+    const r = TILE_SZ*0.45;
+    const px = player.x*TILE_SZ+TILE_SZ/2, py = player.y*TILE_SZ+TILE_SZ/2;
+    const t = performance.now()/200; const mouth = (Math.sin(t)+1)/2 * 0.6 + 0.2;
+    let ang = 0; if(player.dir===dirs.right) ang=0; else if(player.dir===dirs.left) ang=Math.PI; else if(player.dir===dirs.up) ang=-Math.PI/2; else if(player.dir===dirs.down) ang=Math.PI/2;
+    ctx.fillStyle = player.dead ? '#999' : player.color;
+    ctx.beginPath(); ctx.moveTo(px,py); ctx.arc(px,py,r, ang+mouth, ang+(Math.PI*2-mouth)); ctx.closePath(); ctx.fill();
+    // hardhat
+    ctx.fillStyle = '#ffdd55'; ctx.fillRect(px-r*0.7, py-r*0.9, r*1.4, r*0.5); ctx.fillStyle = '#b38600'; ctx.fillRect(px-r*0.7, py-r*0.6, r*1.4, r*0.1);
+  }
+
+  function drawGhost(g){
+    const r = TILE_SZ*0.45; const px = g.x*TILE_SZ+TILE_SZ/2, py = g.y*TILE_SZ+TILE_SZ/2;
+    const body = g.frightened>0 && !g.dead ? '#3b82f6' : g.color;
+    ctx.fillStyle = g.dead ? '#444' : body;
+    ctx.beginPath(); ctx.arc(px,py-4, r, Math.PI, 0); ctx.rect(px-r, py-4, r*2, r*1.4); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(px-r*0.4,py-4, r*0.35, 0, Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.arc(px+r*0.4,py-4, r*0.35, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#222'; ctx.beginPath(); ctx.arc(px-r*0.4 + (g.dir.x*3),py-4+(g.dir.y*3), r*0.15, 0, Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.arc(px+r*0.4 + (g.dir.x*3),py-4+(g.dir.y*3), r*0.15, 0, Math.PI*2); ctx.fill();
+  }
+
+  function dist2(ax,ay,bx,by){ const dx=ax-bx, dy=ay-by; return dx*dx+dy*dy; }
+
+  function chooseDir(g){
+    const options = [dirs.left, dirs.right, dirs.up, dirs.down];
+    const cx=Math.round(g.x), cy=Math.round(g.y);
+    const valid = options.filter(d=>canMove(cx+d.x, cy+d.y));
+    if(valid.length===0) return g.dir;
+    let best = valid[0]; let bestScore = -Infinity; const targetBias = g.frightened>0 ? -1 : 1;
+    for(const d of valid){
+      if(g.dir && d.x===-g.dir.x && d.y===-g.dir.y && Math.random()<0.6) continue;
+      const nx=cx+d.x, ny=cy+d.y;
+      let sc = -dist2(nx,ny, player.x,player.y)*targetBias + (Math.random()*2-1)*0.5;
+      if(maze[ny] && maze[ny][nx]===1) sc-=999;
+      if(sc>bestScore){ bestScore=sc; best=d; }
+    }
+    return best;
+  }
+
+  function update(dt){
+    if(gameOver) return;
+    stepEntity(player, dt); eatPellet();
+    ghosts.forEach(g=>{
+      if(g.frightened>0) g.frightened = Math.max(0, g.frightened-dt);
+      if(Math.abs(g.x-Math.round(g.x))<0.05 && Math.abs(g.y-Math.round(g.y))<0.05){ g.dir = chooseDir(g) || g.dir; }
+      stepEntity(g, dt*(g.dead?1.4:1));
+      const d2 = dist2(g.x,g.y, player.x,player.y);
+      if(d2<0.3){
+        if(g.frightened>0 && !g.dead){ score+=200; g.dead=true; updateHUD(); }
+        else if(!g.dead){ lives--; updateHUD(); if(lives<=0){ gameOver=true; } else { player.dead=true; setTimeout(()=>{ player.dead=false; resetPositions(); }, 600); } }
+      }
+      if(g.dead){ if(Math.abs(g.x-14)<1 && Math.abs(g.y-14)<1){ g.dead=false; g.frightened=0; }
+        else { const dirX = Math.sign(14 - g.x); const dirY = Math.sign(14 - g.y); g.dir = Math.abs(dirX)>Math.abs(dirY) ? (dirX<0?dirs.left:dirs.right) : (dirY<0?dirs.up:dirs.down); }
+      }
+    });
+  }
+
+  function resetPositions(){
+    player.x=14; player.y=23; player.dir=dirs.left; player.nextDir=null;
+    ghosts[0].x=13; ghosts[0].y=14; ghosts[1].x=14; ghosts[1].y=14; ghosts[2].x=15; ghosts[2].y=14;
+    ghosts.forEach(g=>{ g.dir=dirs.left; });
+  }
+
+  function draw(){
+    drawMaze(); drawPellets(); drawPlayer(); ghosts.forEach(drawGhost);
+    if(gameOver){ overlayMessage('GAME OVER'); } else if(win){ overlayMessage('LIVELLO COMPLETATO'); }
+  }
+
+  function overlayMessage(msg){ ctx.fillStyle = '#0009'; ctx.fillRect(0,0,W,H); ctx.fillStyle = '#e8f0ff'; ctx.font = 'bold 36px system-ui, sans-serif'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText(msg, W/2, H/2); }
+
+  // Main loop
+  let last=performance.now();
+  function loop(ts){ const dt = Math.min(0.05, (ts-last)/1000); last=ts; update(dt); draw(); requestAnimationFrame(loop); }
+
+  // init
+  restartAll(); requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
